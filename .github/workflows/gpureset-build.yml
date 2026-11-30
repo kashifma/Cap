@@ -1,0 +1,150 @@
+name: Scratch gpureset builds
+
+on:
+  push:
+    branches:
+      - "ci/gpureset-build-*"
+
+permissions:
+  contents: read
+
+jobs:
+  cli:
+    name: cap ${{ matrix.arm }}
+    runs-on: blacksmith-8vcpu-windows-2025
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"arm":"main","sha":"4fd87ad05715d273e4e177ef69b7c0288f1ec31f","diag":"0","check":"0"},{"arm":"nonotice","sha":"aafbc7f74724f580acd8ff8a6867f26c1eb3954d","diag":"0","check":"1"},{"arm":"head","sha":"c035a9ce528888f8bd3c4700c3f8a4b6905bc776","diag":"0","check":"notice"}]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Select tree
+        shell: bash
+        run: |
+          cp .github/gpureset/*.py "$RUNNER_TEMP/"
+          git -c protocol.version=2 fetch --no-tags --depth 1 "https://github.com/${{ github.repository }}" ${{ matrix.sha }}
+          git checkout -f --detach ${{ matrix.sha }}
+          git rev-parse HEAD
+      - uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          target: x86_64-pc-windows-msvc
+          prefix-key: v1-rust-release
+          save-cache: "false"
+      - name: Native dependencies
+        shell: bash
+        env:
+          RUST_TARGET_TRIPLE: x86_64-pc-windows-msvc
+        run: node scripts/setup.js
+      - name: Build plain and diag
+        shell: bash
+        run: |
+          set -euo pipefail
+          package() {
+            out="$RUNNER_TEMP/out/$1"; mkdir -p "$out"
+            cp target/release/cap.exe "$out/"
+            cp target/ffmpeg/bin/*.dll "$out/"
+            git rev-parse HEAD > "$out/head.sha"
+            git diff --stat > "$out/diff.txt"
+            sha256sum "$out/cap.exe" | tee "$out/cap.exe.sha256"
+          }
+          echo "building commit $(git rev-parse HEAD)"
+          cargo build --locked --release -p cap
+          package ${{ matrix.arm }}
+          if [ "${{ matrix.diag }}" != "0" ]; then
+            python "$RUNNER_TEMP/${{ matrix.diag }}_patch.py" "$PWD"
+            cargo build --locked --release -p cap
+            package ${{ matrix.arm }}-diag
+            git diff > "$RUNNER_TEMP/out/${{ matrix.arm }}-diag/diag.patch"
+            git apply -R "$RUNNER_TEMP/out/${{ matrix.arm }}-diag/diag.patch"
+            git diff --stat
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cap-${{ matrix.arm }}
+          path: ${{ runner.temp }}/out
+          retention-days: 3
+      - name: Checks
+        if: ${{ matrix.check != '0' }}
+        shell: bash
+        run: |
+          export PATH="$PWD/target/ffmpeg/bin:$PATH"
+          cargo test --locked -p cap-enc-ffmpeg --lib video::retired_encoder -- --nocapture 2>&1 | tail -60
+          test ${PIPESTATUS[0]} -eq 0
+          if [ "${{ matrix.check }}" = "notice" ]; then
+            cargo test --locked -p cap-recording --lib screen_stop_ 2>&1 | tail -30
+            test ${PIPESTATUS[0]} -eq 0
+            cargo test --locked -p cap --bin cap screen_stop_ 2>&1 | tail -30
+            test ${PIPESTATUS[0]} -eq 0
+          fi
+          if [ "${{ matrix.check }}" = "late" ]; then
+            cargo test --locked -p cap-recording --lib late_stop_ 2>&1 | tail -60
+            test ${PIPESTATUS[0]} -eq 0
+          fi
+          cargo clippy --locked -p cap-recording -p cap-enc-ffmpeg -p cap -- -D warnings 2>&1 | tail -120
+          test ${PIPESTATUS[0]} -eq 0
+          echo "--- informational: clippy over test targets, lines naming this change"
+          cargo clippy --locked -p cap-enc-ffmpeg --all-targets -- -D warnings 2>&1 | grep -B6 -A24 "retired_encoder\|pose_as_failed\|install_software_retiring" || echo "nothing names this change"
+
+  desktop:
+    name: desktop ${{ matrix.arm }}
+    runs-on: blacksmith-8vcpu-windows-2025
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"arm":"dhead","sha":"c035a9ce528888f8bd3c4700c3f8a4b6905bc776"}]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Select tree
+        shell: bash
+        run: |
+          git -c protocol.version=2 fetch --no-tags --depth 1 "https://github.com/${{ github.repository }}" ${{ matrix.sha }}
+          git checkout -f --detach ${{ matrix.sha }}
+          git rev-parse HEAD
+      - name: Allow long paths
+        run: git config --global core.longpaths true
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          target: x86_64-pc-windows-msvc
+          prefix-key: v1-rust-gpui
+          save-cache: "false"
+          workspaces: apps/desktop-gpui -> target
+      - name: Native dependencies
+        shell: bash
+        env:
+          RUST_TARGET_TRIPLE: x86_64-pc-windows-msvc
+        run: node scripts/setup.js
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out/${{ matrix.arm }}"; mkdir -p "$out"
+          echo "building commit $(git rev-parse HEAD)"
+          bash scripts/build-gpui-binary.sh release x86_64-pc-windows-msvc
+          bin=apps/desktop-gpui/target/x86_64-pc-windows-msvc/release
+          cp "$bin/cap-gpui.exe" "$out/"
+          cp target/ffmpeg/bin/*.dll "$out/"
+          cp target/native-deps/dxc/*.dll "$out/" || true
+          cp target/native-deps/onnxruntime/lib/*.dll "$out/" || true
+          cp target/native-deps/vcruntime/*.dll "$out/" || true
+          git rev-parse HEAD > "$out/head.sha"
+          sha256sum "$out/cap-gpui.exe" | tee "$out/cap-gpui.exe.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-${{ matrix.arm }}
+          path: ${{ runner.temp }}/out
+          retention-days: 3
