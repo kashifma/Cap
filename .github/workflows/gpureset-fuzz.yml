@@ -1,0 +1,65 @@
+name: Scratch stop-path chase (main beside 0.6.3)
+
+on:
+  push:
+    branches:
+      - "ci/gpureset-fuzz-*"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  run:
+    name: chase job ${{ matrix.job }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"job": 201, "healthy": 75, "pause": 0}, {"job": 202, "healthy": 75, "pause": 0}, {"job": 203, "healthy": 75, "pause": 0}, {"job": 204, "healthy": 75, "pause": 0}, {"job": 205, "healthy": 75, "pause": 0}, {"job": 206, "healthy": 75, "pause": 0}, {"job": 207, "healthy": 75, "pause": 0}, {"job": 208, "healthy": 75, "pause": 0}, {"job": 209, "healthy": 75, "pause": 0}, {"job": 210, "healthy": 75, "pause": 0}, {"job": 211, "healthy": 75, "pause": 0}, {"job": 212, "healthy": 75, "pause": 0}, {"job": 213, "healthy": 75, "pause": 0}, {"job": 214, "healthy": 75, "pause": 0}, {"job": 215, "healthy": 75, "pause": 0}, {"job": 216, "healthy": 75, "pause": 0}, {"job": 217, "healthy": 75, "pause": 0}, {"job": 218, "healthy": 75, "pause": 0}, {"job": 219, "healthy": 75, "pause": 0}, {"job": 220, "healthy": 75, "pause": 0}]
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/gpureset-fuzz
+      - uses: actions/download-artifact@v4
+        with:
+          path: C:\rig\bins
+          pattern: cap-*
+          merge-multiple: true
+          run-id: 46571902061
+          github-token: ${{ github.token }}
+      - name: Facts
+        shell: powershell
+        run: |
+          Get-ChildItem C:\rig\bins -Recurse -Filter head.sha | ForEach-Object { $_.FullName + ' ' + (Get-Content $_.FullName) }
+          Get-ChildItem C:\rig\bins -Recurse -Filter diag.txt | ForEach-Object { $_.FullName; Get-Content $_.FullName }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tools
+        shell: pwsh
+        run: |
+          python -m pip install --quiet psutil
+          New-Item -ItemType Directory -Force C:\rig\ff, C:\rig\out, C:\rig\x | Out-Null
+          curl.exe -sSL -o C:\rig\ff.zip https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip
+          Expand-Archive -Force C:\rig\ff.zip C:\rig\ffx
+          Get-ChildItem C:\rig\ffx -Recurse -Filter ffprobe.exe | ForEach-Object { Copy-Item (Join-Path $_.DirectoryName '*.exe') C:\rig\ff }
+          Copy-Item .github\gpureset-fuzz\*.py C:\rig\x\
+      - name: Chase
+        shell: cmd
+        run: |
+          set PATH=C:\rig\ff;%PATH%
+          cd /d C:\rig\x
+          python clifuzz.py chase --cap-main C:\rig\bins\v063\cap.exe --cap-head C:\rig\bins\main\cap.exe --out C:\rig\out --seed ${{ matrix.job }} --healthy ${{ matrix.healthy }} --pause ${{ matrix.pause }} --streak 0
+          exit /b 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chase-${{ matrix.job }}
+          path: |
+            C:\rig\out\rows.jsonl
+            C:\rig\out\exports\*.log
+            C:\rig\out\runs\**\*.log
+          retention-days: 5
