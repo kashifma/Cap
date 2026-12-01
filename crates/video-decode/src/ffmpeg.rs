@@ -620,7 +620,7 @@ impl<'a> Iterator for FramesIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         #[cfg(feature = "scripted")]
         if let DecoderPackets::Scripted(demuxer) = &mut self.packets {
-            return demuxer.next_frame().map(Ok);
+            return demuxer.next_frame();
         }
 
         let mut frame = avframe::Video::empty();

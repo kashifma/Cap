@@ -101,11 +101,24 @@ pub(crate) struct ScriptState {
     vend_delay_micros: AtomicU64,
     vended: Mutex<Vec<u32>>,
     failing_samples: Mutex<Vec<usize>>,
+    ffmpeg_failures: Mutex<Vec<usize>>,
     #[cfg(target_os = "macos")]
     samples: Mutex<HashMap<usize, avf::SharedSample>>,
 }
 
 impl ScriptState {
+    fn ffmpeg_decode_fails_at(&self, index: usize, keyframe: bool) -> bool {
+        let mut failures = self.ffmpeg_failures.lock().unwrap();
+        let Some(position) = failures.iter().position(|&from| index >= from) else {
+            return false;
+        };
+        if keyframe && index > failures[position] {
+            failures.remove(position);
+            return false;
+        }
+        true
+    }
+
     fn record_vend(&self, index: usize) {
         let delay = self.vend_delay_micros.load(Ordering::Relaxed);
         if delay > 0 {
@@ -200,6 +213,13 @@ impl Registration {
     pub fn fail_avf_read_at(&self, index: usize) {
         self.state.failing_samples.lock().unwrap().push(index);
     }
+
+    /// FFmpeg decoding fails from sample `index` until the next keyframe, as a
+    /// decoder does when it loses the pictures later samples reference. Once
+    /// per call.
+    pub fn fail_ffmpeg_decode_from(&self, index: usize) {
+        self.state.ffmpeg_failures.lock().unwrap().push(index);
+    }
 }
 
 impl Drop for Registration {
@@ -222,6 +242,7 @@ pub fn register(script: Script) -> Registration {
         vend_delay_micros: AtomicU64::new(0),
         vended: Mutex::new(Vec::new()),
         failing_samples: Mutex::new(Vec::new()),
+        ffmpeg_failures: Mutex::new(Vec::new()),
         #[cfg(target_os = "macos")]
         samples: Mutex::new(HashMap::new()),
     });
@@ -285,10 +306,13 @@ impl Demuxer {
         Ok(())
     }
 
-    pub(crate) fn next_frame(&mut self) -> Option<ffmpeg::frame::Video> {
+    pub(crate) fn next_frame(&mut self) -> Option<Result<ffmpeg::frame::Video, ffmpeg::Error>> {
         let frame = self.state.script.frames.get(self.next)?;
         let index = self.next;
         self.next += 1;
+        if self.state.ffmpeg_decode_fails_at(index, frame.keyframe) {
+            return Some(Err(ffmpeg::Error::External));
+        }
         self.state.record_vend(index);
         let mut video =
             ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, FRAME_WIDTH, FRAME_HEIGHT);
@@ -298,7 +322,7 @@ impl Demuxer {
         video.data_mut(1).fill(128);
         video.data_mut(2).fill(128);
         video.set_pts(Some(frame.pts));
-        Some(video)
+        Some(Ok(video))
     }
 
     pub(crate) fn open_decoder(&self) -> Result<ffmpeg::decoder::Video, String> {

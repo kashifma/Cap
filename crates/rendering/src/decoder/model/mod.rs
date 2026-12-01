@@ -1380,6 +1380,55 @@ fn ffmpeg_answers_match_the_reference_model() {
     run_suite(Decoder::Ffmpeg);
 }
 
+/// A decode error leaves no correct picture for the samples after it until
+/// the next keyframe. An export must then get the exact frame or an error,
+/// never an older picture passed off as the frame on screen.
+#[test]
+fn ffmpeg_export_never_passes_off_an_older_frame_after_a_decode_error() {
+    let script = Script {
+        time_base: (1, 30),
+        frames: (0..180)
+            .map(|pts| scripted::ScriptFrame {
+                pts,
+                keyframe: pts % 61 == 0,
+            })
+            .collect(),
+        last_duration: 1,
+    };
+    let runtime = runtime();
+    let registration = scripted::register(script);
+    registration.fail_ffmpeg_decode_from(158);
+    let path = registration.path().to_path_buf();
+    runtime.block_on(async {
+        let handle = spawn_decoder("model", path, 30, 0.0, true)
+            .await
+            .unwrap()
+            .with_max_fallback_distance(2);
+        handle.prefer_sequential_access();
+        let mut wrong = Vec::new();
+        let mut errors = 0;
+        for k in 0..360u32 {
+            let expected = k / 2;
+            let time = (k as f32 + 0.25) / 60.0;
+            match handle.get_frame_for_export(time, k == 0).await {
+                Ok(Some(frame)) => {
+                    let got = frame_identity(&frame);
+                    if got != Some(expected) {
+                        wrong.push((expected, got));
+                    }
+                }
+                Ok(None) => wrong.push((expected, None)),
+                Err(_) => errors += 1,
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} export answers were not the frame on screen ({errors} errors): {wrong:?}",
+            wrong.len()
+        );
+    });
+}
+
 #[test]
 fn ffmpeg_preserves_late_pts_across_playback_and_seeks() {
     let script = Script {
