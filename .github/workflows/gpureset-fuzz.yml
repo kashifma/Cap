@@ -1,0 +1,127 @@
+name: Scratch stop-path chase (pause arm, three trees)
+
+on:
+  push:
+    branches:
+      - "ci/gpureset-fuzz-*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: cap ${{ matrix.arm }}
+    runs-on: blacksmith-8vcpu-windows-2025
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"arm": "main", "sha": "4fd87ad05715d273e4e177ef69b7c0288f1ec31f", "example": "1"}, {"arm": "step1", "sha": "c035a9ce528888f8bd3c4700c3f8a4b6905bc776", "example": "1"}, {"arm": "s2", "sha": "3e783e1aa8153e3008b824fdaea03c6b32f52b85", "example": "1"}]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Select tree
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/scratch"
+          cp .github/gpureset-fuzz/*.py "$RUNNER_TEMP/scratch/"
+          git -c protocol.version=2 fetch --no-tags --depth 1 "https://github.com/${{ github.repository }}" ${{ matrix.sha }}
+          git checkout -f --detach FETCH_HEAD
+          git rev-parse HEAD
+      - uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          target: x86_64-pc-windows-msvc
+          prefix-key: v1-rust-release
+          save-cache: "false"
+      - name: Native dependencies
+        shell: bash
+        env:
+          RUST_TARGET_TRIPLE: x86_64-pc-windows-msvc
+          FUZZ_SKIP_ONNX: "1"
+        run: |
+          python "$RUNNER_TEMP/scratch/v063_setup_patch.py" "$PWD"
+          node scripts/setup.js
+      - name: Build
+        shell: bash
+        env:
+          FUZZ_ONLY_EXAMPLE: "1"
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out/${{ matrix.arm }}"; mkdir -p "$out"
+          git rev-parse HEAD > "$out/head.sha"
+          git checkout -- scripts/setup.js
+          : > "$out/diag.txt"
+          if [ "${{ matrix.example }}" = "1" ]; then python "$RUNNER_TEMP/scratch/diag_fuzz_patch.py" "$PWD" | tee -a "$out/diag.txt"; fi
+          python "$RUNNER_TEMP/scratch/steplog_patch.py" "$PWD" | tee -a "$out/diag.txt"
+          python "$RUNNER_TEMP/scratch/finish_steps_patch.py" "$PWD" | tee -a "$out/diag.txt"
+          python "$RUNNER_TEMP/scratch/sync_steps_patch.py" "$PWD" | tee -a "$out/diag.txt"
+          git diff > "$out/diag.patch"
+          cp target/ffmpeg/bin/*.dll "$out/"
+          cp target/native-deps/dxc/*.dll "$out/"
+          if [ "${{ matrix.example }}" = "1" ]; then
+            cargo rustc --locked --release -p cap-recording --example recording-benchmark -- -C link-arg=/STACK:33554432
+            cp target/release/examples/recording-benchmark.exe "$out/"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cap-${{ matrix.arm }}
+          path: ${{ runner.temp }}/out
+          retention-days: 3
+
+  run:
+    name: chase job ${{ matrix.job }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"job": 301, "healthy": 0, "pause": 38}, {"job": 302, "healthy": 0, "pause": 38}, {"job": 303, "healthy": 0, "pause": 38}, {"job": 304, "healthy": 0, "pause": 38}, {"job": 305, "healthy": 0, "pause": 38}, {"job": 306, "healthy": 0, "pause": 38}, {"job": 307, "healthy": 0, "pause": 38}, {"job": 308, "healthy": 0, "pause": 38}, {"job": 309, "healthy": 0, "pause": 38}, {"job": 310, "healthy": 0, "pause": 37}, {"job": 311, "healthy": 0, "pause": 37}, {"job": 312, "healthy": 0, "pause": 37}, {"job": 313, "healthy": 0, "pause": 37}, {"job": 314, "healthy": 0, "pause": 37}, {"job": 315, "healthy": 0, "pause": 37}, {"job": 316, "healthy": 0, "pause": 37}, {"job": 317, "healthy": 0, "pause": 37}, {"job": 318, "healthy": 0, "pause": 37}, {"job": 319, "healthy": 0, "pause": 37}, {"job": 320, "healthy": 0, "pause": 37}]
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/gpureset-fuzz
+      - uses: actions/download-artifact@v4
+        with:
+          path: C:\rig\bins
+          pattern: cap-*
+          merge-multiple: true
+      - name: Facts
+        shell: powershell
+        run: |
+          Get-ChildItem C:\rig\bins -Recurse -Filter head.sha | ForEach-Object { $_.FullName + ' ' + (Get-Content $_.FullName) }
+          Get-ChildItem C:\rig\bins -Recurse -Filter diag.txt | ForEach-Object { $_.FullName; Get-Content $_.FullName }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tools
+        shell: pwsh
+        run: |
+          python -m pip install --quiet psutil
+          New-Item -ItemType Directory -Force C:\rig\ff, C:\rig\out, C:\rig\x | Out-Null
+          curl.exe -sSL -o C:\rig\ff.zip https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip
+          Expand-Archive -Force C:\rig\ff.zip C:\rig\ffx
+          Get-ChildItem C:\rig\ffx -Recurse -Filter ffprobe.exe | ForEach-Object { Copy-Item (Join-Path $_.DirectoryName '*.exe') C:\rig\ff }
+          Copy-Item .github\gpureset-fuzz\*.py C:\rig\x\
+      - name: Chase
+        shell: cmd
+        run: |
+          set PATH=C:\rig\ff;%PATH%
+          cd /d C:\rig\x
+          python clifuzz.py chase --bench-main C:\rig\bins\main\recording-benchmark.exe --bench-head C:\rig\bins\step1\recording-benchmark.exe --bench-s2 C:\rig\bins\s2\recording-benchmark.exe --out C:\rig\out --seed ${{ matrix.job }} --healthy ${{ matrix.healthy }} --pause ${{ matrix.pause }} --streak 0
+          exit /b 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chase-${{ matrix.job }}
+          path: |
+            C:\rig\out\rows.jsonl
+            C:\rig\out\exports\*.log
+            C:\rig\out\runs\**\*.log
+          retention-days: 5
