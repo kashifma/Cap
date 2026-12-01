@@ -144,6 +144,12 @@ pub(crate) async fn fetch_release(
     channel: UpdateChannel,
     current: &Version,
 ) -> Result<Option<Release>, String> {
+    // Self-built copies never update from Cap's release feed: those updates
+    // are Cap's official binaries, which carry Cap's commercial licence terms.
+    // Rebuild from source instead.
+    if option_env!("CAP_SELF_BUILD").is_some_and(|value| !value.is_empty()) {
+        return Ok(None);
+    }
     let platform = update_platform()?;
     let response = client()?
         .get(endpoint(&platform, channel, current))

@@ -1237,7 +1237,7 @@ enum PlanBadge {
 
 impl PlanBadge {
     fn current() -> Self {
-        if crate::store::auth_snapshot().is_upgraded() {
+        if crate::store::auth_snapshot().has_paid_plan() {
             Self::Pro
         } else if crate::store::commercial_license().is_some() {
             Self::Commercial

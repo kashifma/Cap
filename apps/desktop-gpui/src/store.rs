@@ -1136,6 +1136,13 @@ pub fn excluded_windows_to_json(windows: &[WindowExclusion]) -> Value {
 /// `https://cap.so` -- `default_server_url()` in `general_settings.rs`, which
 /// is also what `clientEnv.VITE_SERVER_URL` resolves to in a release build.
 pub const DEFAULT_SERVER_URL: &str = "https://cap.so";
+/// Server used when no server URL has been saved yet. Builds made with the
+/// `CAP_INITIAL_SERVER_URL` environment variable set default to that server
+/// (for example a self-hosted Cap server); otherwise this is Cap Cloud.
+pub const INITIAL_SERVER_URL: &str = match option_env!("CAP_INITIAL_SERVER_URL") {
+    Some(url) if !url.is_empty() => url,
+    _ => DEFAULT_SERVER_URL,
+};
 
 /// `DEFAULT_FILENAME_TEMPLATE` in `src-tauri/src/recording.rs`, spelled the
 /// same way `general.tsx` spells it.
@@ -1789,7 +1796,7 @@ impl GeneralSettings {
                 .unwrap_or_else(default_excluded_windows),
             update_channel: enum_at(general, "updateChannel"),
             update_download_policy: enum_at(general, "updateDownloadPolicy"),
-            server_url: string_at(general, "serverUrl", DEFAULT_SERVER_URL),
+            server_url: string_at(general, "serverUrl", INITIAL_SERVER_URL),
             enable_telemetry: bool_at(general, "enableTelemetry", true),
             editor_preview_quality: EditorPreviewQuality::from_general(general),
             editor_preview_speed: general
@@ -2113,8 +2120,26 @@ impl AuthSnapshot {
         self.token.is_some()
     }
 
+    /// Whether Pro-gated features are unlocked. On a self-hosted server the
+    /// client-side gates are lifted and that server's own rules apply.
     pub fn is_upgraded(&self) -> bool {
+        self.has_paid_plan() || self.is_self_hosted()
+    }
+
+    /// Whether the signed-in account has a paid Cap plan.
+    pub fn has_paid_plan(&self) -> bool {
         self.plan_upgraded || self.plan_manual
+    }
+
+    /// Whether the configured server is not Cap Cloud (`DEFAULT_SERVER_URL`).
+    pub fn is_self_hosted(&self) -> bool {
+        let server = self.server_url.trim();
+        let server = if server.is_empty() {
+            INITIAL_SERVER_URL
+        } else {
+            server
+        };
+        server.starts_with("http") && !crate::auth::has_same_origin(server, DEFAULT_SERVER_URL)
     }
 }
 
@@ -2133,7 +2158,7 @@ pub fn auth_snapshot() -> AuthSnapshot {
             .and_then(Value::as_object)
             .unwrap_or(&empty),
         "serverUrl",
-        DEFAULT_SERVER_URL,
+        INITIAL_SERVER_URL,
     );
     let token = auth
         .get("secret")

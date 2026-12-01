@@ -1,0 +1,165 @@
+# Self-built Windows installer (unsigned, AGPLv3).
+#
+# Builds Cap for Windows 11 x64 from this repository's source. Cap's commercial
+# licence covers only the binaries Cap distributes, not copies built from
+# source, so this build is used under AGPLv3 (and MIT for the cap-camera* and
+# scap-* crates). See SELF-BUILD.md for what this fork changes.
+#
+# Runs on every push to the selfbuild branch, or from the Actions tab:
+# "Windows self-build" -> "Run workflow".
+# The installer is attached to the run as an artifact and to a GitHub Release
+# in this repository.
+name: Windows self-build
+
+on:
+  # Pushing to the selfbuild branch builds it; main stays a clean mirror of
+  # upstream so "Sync fork" keeps working.
+  push:
+    branches: [selfbuild]
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: "Default Cap server URL baked into the build (leave empty to use the CAP_SERVER_URL repository variable, then selfbuild-server-url.txt)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-selfbuild
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Windows installer
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      CAP_SELF_BUILD: "1"
+      CAP_INITIAL_SERVER_URL: ${{ inputs.server_url != '' && inputs.server_url || vars.CAP_SERVER_URL }}
+      CAP_BUNDLE: apps/desktop-gpui/target/x86_64-pc-windows-msvc/release/bundle
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check server URL
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$CAP_INITIAL_SERVER_URL" && -s selfbuild-server-url.txt ]]; then
+            CAP_INITIAL_SERVER_URL="$(tr -d '[:space:]' < selfbuild-server-url.txt)"
+            echo "CAP_INITIAL_SERVER_URL=$CAP_INITIAL_SERVER_URL" >> "$GITHUB_ENV"
+          fi
+          if [[ -z "$CAP_INITIAL_SERVER_URL" ]]; then
+            echo "::error::No server URL. Set the CAP_SERVER_URL repository variable, enter one when running the workflow, or put it in selfbuild-server-url.txt."
+            exit 1
+          fi
+          if [[ "$CAP_INITIAL_SERVER_URL" != https://* && "$CAP_INITIAL_SERVER_URL" != http://* ]]; then
+            echo "::error::Server URL must start with https:// or http://"
+            exit 1
+          fi
+          echo "Default server: $CAP_INITIAL_SERVER_URL"
+
+      - name: Rust setup
+        uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          target: x86_64-pc-windows-msvc
+          prefix-key: v1-rust-selfbuild
+          save-cache: true
+          cache-on-failure: true
+          workspaces: |
+            . -> target
+            apps/desktop-gpui -> target
+
+      - uses: ./.github/actions/setup-js
+
+      - name: Create .env file in root
+        shell: bash
+        run: |
+          {
+            echo "VITE_ENVIRONMENT=production"
+            echo "VITE_SERVER_URL=$CAP_INITIAL_SERVER_URL"
+            echo "RUST_TARGET_TRIPLE=$TARGET"
+          } >> .env
+
+      - name: Run cap-setup
+        shell: bash
+        run: bun run cap-setup
+        env:
+          RUST_TARGET_TRIPLE: x86_64-pc-windows-msvc
+
+      - name: Build desktop binaries
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: ./scripts/build-desktop-binaries.sh "$TARGET"
+
+      # The final link can exhaust memory on the 16 GB runner; the upstream
+      # release workflow raises the pagefile the same way.
+      - name: Increase pagefile size
+        uses: al-cheb/configure-pagefile-action@a3b6ebd6b634da88790d9c58d4b37a7f4a7b8708 # v1.4
+        with:
+          minimum-size: 16GB
+          maximum-size: 24GB
+          disk-root: "D:"
+
+      # No Authenticode or updater signing: those use Cap's private keys.
+      - name: Build Cap and the NSIS installer
+        shell: bash
+        env:
+          CI: false
+          RUST_TARGET_TRIPLE: x86_64-pc-windows-msvc
+        run: node scripts/bundle-gpui.mjs "$TARGET" --bundles nsis --config tauri.selfbuild.conf.json
+
+      - name: Locate installer
+        id: installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=("$CAP_BUNDLE"/nsis/*.exe)
+          if [[ ${#files[@]} -ne 1 ]]; then
+            echo "::error::Expected one installer in $CAP_BUNDLE/nsis, found ${#files[@]}."
+            ls -la "$CAP_BUNDLE" "$CAP_BUNDLE/nsis" || true
+            exit 1
+          fi
+          version="$(node -p 'require("fs").readFileSync("apps/desktop-gpui/Cargo.toml","utf8").match(/^version = "(.*)"$/m)[1]')"
+          name="Cap-selfbuild_${version}_x64-setup.exe"
+          cp "${files[0]}" "$RUNNER_TEMP/$name"
+          sha256sum "$RUNNER_TEMP/$name" | tee "$RUNNER_TEMP/$name.sha256"
+          {
+            echo "path=$RUNNER_TEMP/$name"
+            echo "name=$name"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.installer.outputs.name }}
+          path: |
+            ${{ steps.installer.outputs.path }}
+            ${{ steps.installer.outputs.path }}.sha256
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: selfbuild-v${{ steps.installer.outputs.version }}-${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            "${{ steps.installer.outputs.path }}" \
+            "${{ steps.installer.outputs.path }}.sha256" \
+            --target "$GITHUB_SHA" \
+            --title "Cap self-build ${{ steps.installer.outputs.version }} (Windows x64)" \
+            --notes "Unsigned self-built Cap for Windows 10/11 x64, built from commit $GITHUB_SHA under AGPLv3. Default server: $CAP_INITIAL_SERVER_URL. See SELF-BUILD.md."

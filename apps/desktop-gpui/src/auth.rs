@@ -268,7 +268,7 @@ pub fn server_url() -> String {
 
 fn normalize_server_url(url: &str) -> String {
     if url.trim().is_empty() {
-        DEFAULT_SERVER_URL.to_string()
+        store::INITIAL_SERVER_URL.to_string()
     } else {
         url.trim_end_matches('/').to_string()
     }
